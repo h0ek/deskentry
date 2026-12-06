@@ -6,10 +6,11 @@ use gtk::{gdk_pixbuf, gio};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::{Builder, NamedTempFile};
 
 const MAX_DESKTOP_BYTES: u64 = 1024 * 1024;
 const MAX_DESKTOP_BUFFER: usize = 1024 * 1024;
@@ -59,29 +60,43 @@ pub fn validate_contents(contents: &str) -> Result<String, String> {
     if crate::model::DesktopDocument::parse(contents).get_main("Type") == Some("Directory") {
         return Err("Directory entries require .directory files; DeskEntry currently saves .desktop files only".to_string());
     }
-    let temp = temporary_path(&std::env::temp_dir(), "validate");
-    atomic_temp_write(&temp, contents.as_bytes()).map_err(|error| error.to_string())?;
+    let mut temp = Builder::new()
+        .prefix(".deskentry-validate-")
+        .suffix(".desktop")
+        .tempfile()
+        .map_err(|error| error.to_string())?;
+    temp.write_all(contents.as_bytes())
+        .map_err(|error| error.to_string())?;
 
     let output = Command::new("desktop-file-validate")
-        .arg(&temp)
+        .arg(temp.path())
         .output()
-        .map_err(|error| format!("desktop-file-validate failed to start: {error}"));
-    let _ = fs::remove_file(&temp);
-    let output = output?;
+        .map_err(|error| format!("desktop-file-validate failed to start: {error}"))?;
 
     if output.status.success() {
         return Ok("Desktop entry is valid".to_string());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let message = if stderr.is_empty() { stdout } else { stderr };
-
+    let message = validation_diagnostics(&output, temp.path());
     if message.is_empty() {
         Err("desktop-file-validate rejected the entry".to_string())
     } else {
         Err(message)
     }
+}
+
+fn validation_diagnostics(output: &std::process::Output, path: &Path) -> String {
+    let prefix = format!("{}:", path.display());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut seen = std::collections::HashSet::new();
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(|line| line.strip_prefix(&prefix).unwrap_or(line).trim())
+        .filter(|line| !line.is_empty() && seen.insert(*line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn load_desktop_file(path: &Path) -> Result<LoadedDesktopFile, String> {
@@ -132,6 +147,91 @@ pub fn save_user_override(
         path: target,
         warning: refresh_desktop_database(&dir),
     })
+}
+
+pub fn convert_user_symlink(
+    id: &str,
+    contents: &str,
+    path: &Path,
+    expected: &scanner::DesktopSymlink,
+) -> Result<SaveResult, String> {
+    let dir = xdg::user_applications_dir()
+        .ok_or_else(|| "Cannot determine the XDG user data directory".to_string())?;
+    validate_contents(contents)?;
+    let warning = replace_user_symlink(&dir, id, path, expected, contents.as_bytes())?;
+    let warnings = [warning, refresh_desktop_database(&dir)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Ok(SaveResult {
+        path: path.to_path_buf(),
+        warning: (!warnings.is_empty()).then(|| warnings.join(". ")),
+    })
+}
+
+fn replace_user_symlink(
+    user_dir: &Path,
+    id: &str,
+    path: &Path,
+    expected: &scanner::DesktopSymlink,
+    contents: &[u8],
+) -> Result<Option<String>, String> {
+    user_save_target(user_dir, id, Some(path))?;
+    let relative = path
+        .strip_prefix(user_dir)
+        .map_err(|error| error.to_string())?;
+    let name = relative.file_name().ok_or("Invalid desktop filename")?;
+    let parent = relative.parent().ok_or("Entry has no parent")?;
+
+    let directory = open_user_directory(user_dir, parent).map_err(|error| error.to_string())?;
+    directory.try_lock().map_err(|error| error.to_string())?;
+    let pinned_parent = descriptor_path(&directory);
+    let target = pinned_parent.join(name);
+    let temp = write_temporary_file(&pinned_parent, contents).map_err(|error| error.to_string())?;
+
+    let symlink = scanner::read_desktop_file(&target).and_then(|(_, symlink)| symlink);
+    if symlink.as_ref() != Some(expected) || !is_current_directory(user_dir, parent, &directory) {
+        return Err(
+            "The symbolic link or its target changed. Reload entries before converting."
+                .to_string(),
+        );
+    }
+
+    temp.persist(&target).map_err(|error| error.to_string())?;
+    Ok(directory
+        .sync_all()
+        .err()
+        .map(|error| format!("Could not sync the applications directory: {error}")))
+}
+
+fn open_user_directory(user_dir: &Path, relative: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut directory = options.open(user_dir)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid applications directory",
+            ));
+        };
+        directory = options.open(descriptor_path(&directory).join(name))?;
+    }
+    Ok(directory)
+}
+
+fn is_current_directory(user_dir: &Path, parent: &Path, directory: &File) -> bool {
+    open_user_directory(user_dir, parent)
+        .and_then(|current| Ok((current.metadata()?, directory.metadata()?)))
+        .is_ok_and(|(current, pinned)| {
+            current.dev() == pinned.dev() && current.ino() == pinned.ino()
+        })
+}
+
+fn descriptor_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 pub fn remove_user_override(path: &Path) -> Result<Option<String>, String> {
@@ -627,63 +727,37 @@ fn backup_existing_file(target: &Path) -> Result<(), String> {
 }
 
 fn atomic_write(target: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no parent"))?;
-    let temp = temporary_path(parent, "save");
-
-    if let Err(error) = atomic_temp_write(&temp, contents) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o644)) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-
-    sync_directory(parent)
+    write_atomic(target, contents, true)
 }
 
 fn atomic_create(target: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic(target, contents, false)
+}
+
+fn write_atomic(target: &Path, contents: &[u8], overwrite: bool) -> io::Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no parent"))?;
-    let temp = temporary_path(parent, "save");
-    let result = (|| {
-        atomic_temp_write(&temp, contents)?;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o644))?;
-        fs::hard_link(&temp, target)
-    })();
-    let cleanup = fs::remove_file(&temp);
-    result?;
-    cleanup?;
+    let temp = write_temporary_file(parent, contents)?;
+    if overwrite {
+        temp.persist(target)?;
+    } else {
+        temp.persist_noclobber(target)?;
+    }
     sync_directory(parent)
 }
 
-fn atomic_temp_write(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(contents)?;
-    file.sync_all()
+fn write_temporary_file(parent: &Path, contents: &[u8]) -> io::Result<NamedTempFile> {
+    let mut temp = Builder::new().prefix(".deskentry-").tempfile_in(parent)?;
+    temp.write_all(contents)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
-}
-
-fn temporary_path(dir: &Path, purpose: &str) -> PathBuf {
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    dir.join(format!(".deskentry-{purpose}-{pid}-{nanos}.desktop"))
 }
 
 fn refresh_desktop_database(dir: &Path) -> Option<String> {
@@ -737,6 +811,7 @@ fn sanitize_icon_name(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_test_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -752,6 +827,193 @@ mod tests {
     fn rejects_oversized_desktop_buffers_before_validation() {
         let oversized = "x".repeat(MAX_DESKTOP_BUFFER + 1);
         assert!(validate_contents(&oversized).is_err());
+    }
+
+    #[test]
+    fn keeps_unique_validation_messages_in_order() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"/tmp/check.desktop: error: invalid Exec\n/tmp/check.desktop: error: invalid Exec\n".to_vec(),
+            stderr: b"error: invalid Exec\n/tmp/check.desktop: error: invalid Name\n".to_vec(),
+        };
+        assert_eq!(
+            validation_diagnostics(&output, Path::new("/tmp/check.desktop")),
+            "error: invalid Exec\nerror: invalid Name",
+        );
+    }
+
+    struct LauncherFixture {
+        root: tempfile::TempDir,
+        user_dir: PathBuf,
+        original: PathBuf,
+        link: PathBuf,
+        expected: scanner::DesktopSymlink,
+    }
+
+    const ORIGINAL: &str = "[Desktop Entry]\nType=Application\nName=Original\nExec=true\n";
+    const LOCAL: &str = "[Desktop Entry]\nType=Application\nName=Local\nExec=true\n";
+
+    fn launcher_fixture() -> Result<LauncherFixture, Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let user_dir = root.path().join("applications");
+        let portal_dir = root.path().join("xdg-desktop-portal/applications");
+        let original = portal_dir.join("app.desktop");
+        let link = user_dir.join("app.desktop");
+        fs::create_dir(&user_dir)?;
+        fs::create_dir_all(&portal_dir)?;
+        fs::write(&original, ORIGINAL)?;
+        std::os::unix::fs::symlink("../xdg-desktop-portal/applications/app.desktop", &link)?;
+        let (_, expected) = scanner::read_desktop_file(&link).ok_or("launcher was not read")?;
+        Ok(LauncherFixture {
+            root,
+            user_dir,
+            original,
+            link,
+            expected: expected.ok_or("launcher symlink was not detected")?,
+        })
+    }
+
+    impl LauncherFixture {
+        fn convert(&self) -> Result<Option<String>, String> {
+            replace_user_symlink(
+                &self.user_dir,
+                "app.desktop",
+                &self.link,
+                &self.expected,
+                LOCAL.as_bytes(),
+            )
+        }
+    }
+
+    #[test]
+    fn converts_relative_portal_link_without_changing_original()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = launcher_fixture()?;
+        assert_eq!(
+            fixture.expected.target,
+            Path::new("../xdg-desktop-portal/applications/app.desktop")
+        );
+        assert!(
+            write_user_entry(
+                &fixture.user_dir,
+                "app.desktop",
+                LOCAL.as_bytes(),
+                Some(&fixture.link)
+            )
+            .is_err()
+        );
+
+        assert_eq!(fixture.convert()?, None);
+        let metadata = fs::symlink_metadata(&fixture.link)?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&fixture.link)?, LOCAL);
+        assert_eq!(fs::read_to_string(&fixture.original)?, ORIGINAL);
+        assert_eq!(fs::read_dir(&fixture.user_dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_conversion_after_target_or_link_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = launcher_fixture()?;
+        fs::write(&fixture.original, LOCAL)?;
+        assert!(fixture.convert().is_err());
+        assert!(
+            fs::symlink_metadata(&fixture.link)?
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_file(&fixture.link)?;
+        fs::write(&fixture.link, ORIGINAL)?;
+        assert!(fixture.convert().is_err());
+        assert_eq!(fs::read_to_string(&fixture.link)?, ORIGINAL);
+
+        fs::remove_file(&fixture.link)?;
+        std::os::unix::fs::symlink("missing.desktop", &fixture.link)?;
+        assert!(fixture.convert().is_err());
+        assert_eq!(fs::read_link(&fixture.link)?, Path::new("missing.desktop"));
+        assert_eq!(fs::read_dir(&fixture.user_dir)?.count(), 1);
+        assert_eq!(fs::read_to_string(&fixture.original)?, LOCAL);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlink_conversion_through_traversal_and_swapped_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = launcher_fixture()?;
+        assert!(
+            replace_user_symlink(
+                &fixture.user_dir,
+                "../app.desktop",
+                &fixture.link,
+                &fixture.expected,
+                LOCAL.as_bytes(),
+            )
+            .is_err()
+        );
+        assert!(
+            replace_user_symlink(
+                &fixture.user_dir,
+                "app.desktop",
+                &fixture
+                    .user_dir
+                    .join("../xdg-desktop-portal/applications/app.desktop"),
+                &fixture.expected,
+                LOCAL.as_bytes(),
+            )
+            .is_err()
+        );
+
+        let pinned = open_user_directory(&fixture.user_dir, Path::new(""))?;
+        let relocated = fixture.root.path().join("relocated");
+        fs::rename(&fixture.user_dir, &relocated)?;
+        std::os::unix::fs::symlink(&relocated, &fixture.user_dir)?;
+        assert!(!is_current_directory(
+            &fixture.user_dir,
+            Path::new(""),
+            &pinned
+        ));
+        assert!(fixture.convert().is_err());
+        assert!(
+            fs::symlink_metadata(relocated.join("app.desktop"))?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&fixture.original)?, ORIGINAL);
+
+        fs::remove_file(&fixture.user_dir)?;
+        fs::create_dir(&fixture.user_dir)?;
+        std::os::unix::fs::symlink(&relocated, fixture.user_dir.join("vendor"))?;
+        assert!(
+            replace_user_symlink(
+                &fixture.user_dir,
+                "vendor-app.desktop",
+                &fixture.user_dir.join("vendor/app.desktop"),
+                &fixture.expected,
+                LOCAL.as_bytes(),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_conversions_replace_the_link_once() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = launcher_fixture()?;
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| fixture.convert());
+            let second = fixture.convert();
+            let first = first.join().map_err(|_| "conversion thread panicked")?;
+            assert_ne!(first.is_ok(), second.is_ok());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        assert_eq!(fs::read_to_string(&fixture.link)?, LOCAL);
+        assert_eq!(fs::read_to_string(&fixture.original)?, ORIGINAL);
+        assert_eq!(fs::read_dir(&fixture.user_dir)?.count(), 1);
+        Ok(())
     }
 
     #[test]

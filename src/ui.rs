@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
+const CONVERT_ENTRY: &str = "Convert to local desktop entry";
 const LOCALIZED_KEYS: [&str; 5] = ["Name", "GenericName", "Comment", "Keywords", "Icon"];
 const BOOLEAN_STATES: [&str; 3] = ["Default", "True", "False"];
 const ACTION_LOCALIZED_KEYS: [&str; 2] = ["Name", "Icon"];
@@ -148,6 +149,8 @@ struct EditorWidgets {
     single_main_window: gtk::DropDown,
     source: gtk::Label,
     file_path: gtk::Label,
+    link_target: gtk::Label,
+    link_target_caption: gtk::Label,
     override_info: gtk::Label,
     original_path: gtk::Label,
     view_original: gtk::Button,
@@ -280,6 +283,8 @@ struct AdvancedFields {
 struct SourceFields {
     source: gtk::Label,
     file_path: gtk::Label,
+    link_target: gtk::Label,
+    link_target_caption: gtk::Label,
     override_info: gtk::Label,
     original_path: gtk::Label,
     view_original: gtk::Button,
@@ -699,6 +704,9 @@ fn build_source_page() -> (gtk::Box, SourceFields) {
     let source = source_label();
     let file_path = source_label();
     file_path.set_selectable(true);
+    let link_target = source_label();
+    link_target.set_selectable(true);
+    let link_target_caption = form_label("Symbolic link target");
     let override_info = source_label();
     let original_path = source_label();
     original_path.set_selectable(true);
@@ -706,10 +714,12 @@ fn build_source_page() -> (gtk::Box, SourceFields) {
     grid.attach(&source, 1, 0, 1, 1);
     grid.attach(&form_label("File"), 0, 1, 1, 1);
     grid.attach(&file_path, 1, 1, 1, 1);
-    grid.attach(&form_label("Override"), 0, 2, 1, 1);
-    grid.attach(&override_info, 1, 2, 1, 1);
-    grid.attach(&form_label("Original"), 0, 3, 1, 1);
-    grid.attach(&original_path, 1, 3, 1, 1);
+    grid.attach(&link_target_caption, 0, 2, 1, 1);
+    grid.attach(&link_target, 1, 2, 1, 1);
+    grid.attach(&form_label("Override"), 0, 3, 1, 1);
+    grid.attach(&override_info, 1, 3, 1, 1);
+    grid.attach(&form_label("Original"), 0, 4, 1, 1);
+    grid.attach(&original_path, 1, 4, 1, 1);
     page.append(&grid);
 
     let view_original = gtk::Button::with_label("View Original Source");
@@ -741,6 +751,8 @@ fn build_source_page() -> (gtk::Box, SourceFields) {
     let fields = SourceFields {
         source,
         file_path,
+        link_target,
+        link_target_caption,
         override_info,
         original_path,
         view_original,
@@ -901,6 +913,8 @@ fn combine_editor_widgets(parts: EditorParts) -> EditorWidgets {
         single_main_window: advanced.single_main_window,
         source: source.source,
         file_path: source.file_path,
+        link_target: source.link_target,
+        link_target_caption: source.link_target_caption,
         override_info: source.override_info,
         original_path: source.original_path,
         view_original: source.view_original,
@@ -1020,7 +1034,9 @@ fn mark_dirty_sink(sink: &Rc<RefCell<Option<DirtySink>>>) {
 fn clear_dirty_indicator(widgets: &EditorWidgets) {
     widgets.dirty_indicator.set_text("");
     widgets.dirty_indicator.set_visible(false);
-    widgets.save.set_sensitive(false);
+    widgets
+        .save
+        .set_sensitive(widgets.save.label().as_deref() == Some(CONVERT_ENTRY));
 }
 
 fn set_clean_baseline(state: &Rc<RefCell<AppState>>, widgets: &EditorWidgets) {
@@ -1031,6 +1047,9 @@ fn set_clean_baseline(state: &Rc<RefCell<AppState>>, widgets: &EditorWidgets) {
         widgets.save.set_sensitive(true);
     } else {
         clear_dirty_indicator(widgets);
+        widgets
+            .save
+            .set_sensitive(selected_user_symlink(&state.borrow()).is_some());
     }
 }
 
@@ -1049,6 +1068,9 @@ fn has_unsaved_changes(state: &Rc<RefCell<AppState>>, widgets: &EditorWidgets) -
             .is_some_and(|baseline| baseline != &snapshot);
     if !dirty {
         clear_dirty_indicator(widgets);
+        widgets
+            .save
+            .set_sensitive(selected_user_symlink(&borrowed).is_some());
     }
     dirty
 }
@@ -1320,9 +1342,7 @@ fn connect_window_actions(
     let save_state = state.clone();
     let save_widgets = widgets.clone();
     save.connect_activate(move |_, _| {
-        if let Err(error) = save_current_entry(&save_state, &save_widgets) {
-            show_editor_error(&save_widgets, "Save Failed", &error);
-        }
+        request_save(&save_state, &save_widgets, None);
     });
     widgets.window.add_action(&save);
 
@@ -1401,7 +1421,12 @@ fn confirm_unsaved_changes(
         .detail("Unsaved changes will be lost if you discard them.")
         .modal(true)
         .build();
-    dialog.set_buttons(&["Cancel", "Discard", "Save"]);
+    let save_label = if selected_user_symlink(&state.borrow()).is_some() {
+        "Convert…"
+    } else {
+        "Save"
+    };
+    dialog.set_buttons(&["Cancel", "Discard", save_label]);
     dialog.set_cancel_button(0);
     dialog.set_default_button(0);
 
@@ -1413,10 +1438,7 @@ fn confirm_unsaved_changes(
         None::<&gio::Cancellable>,
         move |result| match result {
             Ok(1) => perform_pending_action(&state, &widgets, action),
-            Ok(2) => match save_current_entry(&state, &widgets) {
-                Ok(()) => perform_pending_action(&state, &widgets, action),
-                Err(error) => show_editor_error(&widgets, "Save Failed", &error),
-            },
+            Ok(2) => request_save(&state, &widgets, Some(action)),
             _ => {}
         },
     );
@@ -1460,22 +1482,84 @@ fn connect_save(state: &Rc<RefCell<AppState>>, widgets: &AppWidgets) {
     let state = state.clone();
     let widgets = widgets.clone();
     widgets.editor.save.clone().connect_clicked(move |_| {
-        if let Err(error) = save_current_entry(&state, &widgets) {
-            show_editor_error(&widgets, "Save Failed", &error);
+        request_save(&state, &widgets, None);
+    });
+}
+
+fn selected_user_symlink(state: &AppState) -> Option<(&Path, &scanner::DesktopSymlink)> {
+    let id = state.selected_id.as_ref()?;
+    let entry = state
+        .groups
+        .iter()
+        .find(|group| &group.id == id)?
+        .effective()?;
+    let symlink = entry.symlink.as_ref()?;
+    (entry.source == SourceKind::User).then_some((entry.path.as_path(), symlink))
+}
+
+fn request_save(
+    state: &Rc<RefCell<AppState>>,
+    widgets: &AppWidgets,
+    action: Option<PendingAction>,
+) {
+    let finish = |state: &Rc<RefCell<AppState>>,
+                  widgets: &AppWidgets,
+                  result: Result<(), String>| match result {
+        Ok(()) => {
+            if let Some(action) = action {
+                perform_pending_action(state, widgets, action);
+            }
+        }
+        Err(error) => show_editor_error(widgets, "Save Failed", &error),
+    };
+
+    let selection = selected_user_symlink(&state.borrow())
+        .map(|(path, symlink)| (path.to_path_buf(), symlink.clone()));
+    let Some((path, symlink)) = selection else {
+        finish(state, widgets, save_current_entry(state, widgets, None));
+        return;
+    };
+    let dialog = confirmation_dialog(
+        "Convert to local desktop entry?",
+        &format!(
+            "DeskEntry will replace the symbolic link at {} with a local file and save your edits. The original at {} will remain untouched. Future changes to the original will no longer appear in this entry.",
+            path.display(),
+            link_target_path(&path, &symlink.target).display(),
+        ),
+        "Convert",
+    );
+    let state = state.clone();
+    let widgets = widgets.clone();
+    let parent = widgets.window.clone();
+    dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |response| {
+        if response == Ok(1) {
+            let result = save_current_entry(&state, &widgets, Some((&path, &symlink)));
+            finish(&state, &widgets, result);
         }
     });
 }
 
-fn save_current_entry(state: &Rc<RefCell<AppState>>, widgets: &AppWidgets) -> Result<(), String> {
+fn link_target_path(path: &Path, target: &Path) -> PathBuf {
+    path.with_file_name(target)
+}
+
+fn save_current_entry(
+    state: &Rc<RefCell<AppState>>,
+    widgets: &AppWidgets,
+    conversion: Option<(&Path, &scanner::DesktopSymlink)>,
+) -> Result<(), String> {
     let Some(mut document) = state.borrow().document.clone() else {
         return Err("Select or create a desktop entry first".to_string());
     };
     let needs_initial_save = state.borrow().persistence.needs_initial_save();
-    if !needs_initial_save && !has_unsaved_changes(state, &widgets.editor) {
+    let has_changes = has_unsaved_changes(state, &widgets.editor);
+    if conversion.is_none() && !needs_initial_save && !has_changes {
         set_status(&widgets.editor, "No changes to save");
         return Ok(());
     }
-    apply_widgets_to_document(&widgets.editor, &mut document)?;
+    if conversion.is_none() || has_changes {
+        apply_widgets_to_document(&widgets.editor, &mut document)?;
+    }
     let id = current_save_id(state, &widgets.editor);
     let id_exists = {
         let borrowed = state.borrow();
@@ -1503,14 +1587,26 @@ fn save_current_entry(state: &Rc<RefCell<AppState>>, widgets: &AppWidgets) -> Re
             None
         }
     };
-    let result = storage::save_user_override(&id, &document.serialize(), user_path.as_deref())?;
+    let contents = document.serialize();
+    let (result, message) = if let Some((path, symlink)) = conversion {
+        if selected_user_symlink(&state.borrow()) != Some((path, symlink)) {
+            return Err(
+                "The selected symbolic link changed. Reload entries before converting.".to_string(),
+            );
+        }
+        (
+            storage::convert_user_symlink(&id, &contents, path, symlink)?,
+            "Converted to local desktop entry",
+        )
+    } else {
+        (
+            storage::save_user_override(&id, &contents, user_path.as_deref())?,
+            "Saved user override",
+        )
+    };
     update_state_after_save(state, &id, document, result.path);
     reload_entries(state, widgets, Some(&id));
-    set_success_status(
-        &widgets.editor,
-        "Saved user override",
-        result.warning.as_deref(),
-    );
+    set_success_status(&widgets.editor, message, result.warning.as_deref());
     Ok(())
 }
 
@@ -2161,6 +2257,18 @@ fn load_entry(state: &Rc<RefCell<AppState>>, widgets: &AppWidgets, id: &str) {
         .editor
         .file_path
         .set_text(&selected.effective.path.to_string_lossy());
+    if let Some(symlink) = &selected.effective.symlink {
+        let target = link_target_path(&selected.effective.path, &symlink.target);
+        widgets
+            .editor
+            .link_target
+            .set_text(&target.to_string_lossy());
+        widgets.editor.link_target.set_visible(true);
+        widgets.editor.link_target_caption.set_visible(true);
+        if selected.effective.source == SourceKind::User {
+            widgets.editor.save.set_label(CONVERT_ENTRY);
+        }
+    }
     widgets.editor.open_location.set_sensitive(true);
     widgets.editor.launch.set_sensitive(true);
     set_override_state(
@@ -3399,6 +3507,9 @@ fn set_editor_sensitive(widgets: &EditorWidgets, sensitive: bool) {
     widgets.single_main_window.set_sensitive(sensitive);
     widgets.locale_list.set_sensitive(sensitive);
     widgets.add_locale.set_sensitive(sensitive);
+    widgets.save.set_label("Save");
+    widgets.link_target.set_visible(false);
+    widgets.link_target_caption.set_visible(false);
     widgets.validate.set_sensitive(sensitive);
     widgets.revert.set_sensitive(sensitive);
     widgets.open_location.set_sensitive(false);

@@ -38,6 +38,8 @@ DeskEntry is a GNOME-first manager for Linux `.desktop` files. It discovers desk
 
 Select a desktop entry from the sidebar, edit its fields and choose **Save**. Changes to system, Flatpak, Snap or other package-managed entries are written as a user override in `$XDG_DATA_HOME/applications`.
 
+The **Source** page shows the target of an entry that is a symbolic link. For links in your user applications directory, choose **Convert to local desktop entry** to replace the link with an editable local file. The original file stays in place. Changes to the original will no longer be reflected in the local entry.
+
 Use **Reset Override** to remove a user override and restore the next entry in XDG precedence order. **Delete** is available only for user-owned entries. The **Source** page shows the current original behind an override and lets you review or selectively reuse its values.
 
 Keyboard shortcuts:

@@ -4,6 +4,7 @@ use crate::xdg;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const FLATPAK_SYSTEM: &str = "/var/lib/flatpak/exports/share/applications";
@@ -42,6 +43,31 @@ pub struct EntryVariant {
     pub source: SourceKind,
     pub priority: usize,
     pub document: DesktopDocument,
+    pub symlink: Option<DesktopSymlink>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopSymlink {
+    pub target: PathBuf,
+    link_stamp: FileStamp,
+    source_stamp: FileStamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl From<&fs::Metadata> for FileStamp {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +108,7 @@ pub fn scan_entries() -> Vec<EntryGroup> {
             let Some(id) = desktop_file_id(relative) else {
                 continue;
             };
-            let Some(contents) = read_desktop_file(&path) else {
+            let Some((contents, symlink)) = read_desktop_file(&path) else {
                 continue;
             };
             let document = DesktopDocument::parse(&contents);
@@ -92,6 +118,7 @@ pub fn scan_entries() -> Vec<EntryGroup> {
                 source,
                 priority,
                 document,
+                symlink,
             });
         }
     }
@@ -194,21 +221,43 @@ fn has_desktop_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension == "desktop")
 }
 
-fn read_desktop_file(path: &Path) -> Option<String> {
-    let file = open_regular(path, false).ok()?;
+pub(crate) fn read_desktop_file(path: &Path) -> Option<(String, Option<DesktopSymlink>)> {
+    let entry = fs::symlink_metadata(path).ok()?;
+    let is_symlink = entry.file_type().is_symlink();
+    let file = open_regular(path, !is_symlink).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DESKTOP_BYTES {
+    if metadata.len() > MAX_DESKTOP_BYTES {
         return None;
     }
 
     let mut bytes = Vec::new();
-    file.take(MAX_DESKTOP_BYTES + 1)
+    (&file)
+        .take(MAX_DESKTOP_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() > MAX_DESKTOP_BUFFER {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    let contents = String::from_utf8(bytes).ok()?;
+
+    let symlink = if is_symlink {
+        let target = fs::read_link(path).ok()?;
+        let link_stamp = FileStamp::from(&entry);
+        let source_stamp = FileStamp::from(&metadata);
+        if FileStamp::from(&fs::metadata(path).ok()?) != source_stamp
+            || FileStamp::from(&fs::symlink_metadata(path).ok()?) != link_stamp
+        {
+            return None;
+        }
+        Some(DesktopSymlink {
+            target,
+            link_stamp,
+            source_stamp,
+        })
+    } else {
+        None
+    };
+    Some((contents, symlink))
 }
 
 pub(crate) fn desktop_file_id(relative: &Path) -> Option<String> {
@@ -259,8 +308,8 @@ mod tests {
         symlink(&normal, &regular_link).map_err(|error| error.to_string())?;
         assert!(read_desktop_file(&fifo_link).is_none());
         assert_eq!(
-            read_desktop_file(&regular_link).as_deref(),
-            Some("[Desktop Entry]\nName=Test\n")
+            read_desktop_file(&regular_link).map(|(contents, _)| contents),
+            Some("[Desktop Entry]\nName=Test\n".to_string())
         );
         fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
         Ok(())
@@ -274,6 +323,7 @@ mod tests {
                 path: PathBuf::from("/tmp/org.example.Hidden.desktop"),
                 source: SourceKind::User,
                 priority: 0,
+                symlink: None,
                 document: DesktopDocument::parse("[Desktop Entry]\nHidden=true\n"),
             }],
         };
